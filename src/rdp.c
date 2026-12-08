@@ -306,6 +306,25 @@ static bool clamp_rect(const struct wr_frame *f, int32_t *x, int32_t *y,
     return *width > 0 && *height > 0;
 }
 
+// Smallest rectangle covering the damage. False when nothing is left of it.
+static bool damage_bounds(const struct wr_frame *f, int32_t *x, int32_t *y,
+                          int32_t *w, int32_t *h) {
+    int32_t x0 = f->damage[0].x, y0 = f->damage[0].y;
+    int32_t x1 = x0 + f->damage[0].width, y1 = y0 + f->damage[0].height;
+
+    for (int i = 1; i < f->damage_count; i++) {
+        const int32_t dx0 = f->damage[i].x, dy0 = f->damage[i].y;
+        const int32_t dx1 = dx0 + f->damage[i].width, dy1 = dy0 + f->damage[i].height;
+        if (dx0 < x0) x0 = dx0;
+        if (dy0 < y0) y0 = dy0;
+        if (dx1 > x1) x1 = dx1;
+        if (dy1 > y1) y1 = dy1;
+    }
+
+    *x = x0; *y = y0; *w = x1 - x0; *h = y1 - y0;
+    return clamp_rect(f, x, y, w, h);
+}
+
 // The BGRX32 surface the encoder reads from. Every codec path grows it, so it
 // lives in one place: a path that forgot to would write through a NULL pointer.
 static bool ensure_mirror_size(struct wr_server *s, const struct wr_frame *f) {
@@ -434,10 +453,18 @@ static bool send_frame(struct wr_server *s, const struct wr_frame *f, bool full)
     if (!full && !f->damage_overflowed && f->damage_count == 0)
         return true;    // the frame carries no damage: nothing changed
 
-    if (s->codec == 2)
-        return send_nsc_frame(s, f, 0, 0, (int32_t)f->width, (int32_t)f->height);
-    if (s->codec == 3)
-        return send_raw_surface(s, f, 0, 0, (int32_t)f->width, (int32_t)f->height);
+    if (s->codec == 2 || s->codec == 3) {
+        // One rectangle per frame on these paths as the bounding box of damage. 
+        int32_t x = 0, y = 0, w = (int32_t)f->width, h = (int32_t)f->height;
+        if (!full && !f->damage_overflowed) {
+            if (!damage_bounds(f, &x, &y, &w, &h)) return true;
+	    // NSCodec wants the box's left edge on a 16-byte boundary.
+            w += x & 15;
+            x &= ~15;
+        }
+        if (s->codec == 2) return send_nsc_frame(s, f, x, y, w, h);
+        return send_raw_surface(s, f, x, y, w, h);
+    }
     if (!s->rfx) return true;
 
     if (resized) {
