@@ -769,6 +769,14 @@ static BOOL peer_activate(freerdp_peer *peer) {
     fprintf(stderr, "wayrdp: %s connected, serving %ux%u\n",
             peer->hostname, width, height);
 
+    // Nothing here sends a cursor bitmap, so the client needs to be told to
+    // draw its own cursor. SYSPTR_NULL means hide it, resulting in no cursor shown.
+    if (peer->context->update->pointer) {
+        POINTER_SYSTEM_UPDATE pointer_system = { 0 };
+        pointer_system.type = SYSPTR_DEFAULT;
+        peer->context->update->pointer->PointerSystem(peer->context, &pointer_system);
+    }
+
     // The client has an empty window and nothing is going to change on a still
     // desktop, so the first paint has to be asked for rather than waited for.
     const struct wr_frame *f = wr_capture_now(s->wayland, 2000);
