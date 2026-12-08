@@ -251,7 +251,7 @@ static void on_global(void *data, struct wl_registry *registry, uint32_t name,
             &zwlr_screencopy_manager_v1_interface, 3);
     else if (!strcmp(interface, zwlr_virtual_pointer_manager_v1_interface.name))
         w->pointer_manager = wl_registry_bind(registry, name,
-            &zwlr_virtual_pointer_manager_v1_interface, 1);
+            &zwlr_virtual_pointer_manager_v1_interface, 2);
     else if (!strcmp(interface, zwp_virtual_keyboard_manager_v1_interface.name))
         w->keyboard_manager = wl_registry_bind(registry, name,
             &zwp_virtual_keyboard_manager_v1_interface, 1);
@@ -747,8 +747,10 @@ bool wr_input_open(struct wr_wayland *w, const char **error) {
         return false;
     }
 
-    w->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(
-        w->pointer_manager, w->seat);
+    // The output gives absolute motion a frame of reference. Without
+    // it motion_absolute is dropped and every click lands on the old position.
+    w->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(
+        w->pointer_manager, w->seat, w->output);
     w->keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(
         w->keyboard_manager, w->seat);
 
