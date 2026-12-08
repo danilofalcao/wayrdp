@@ -21,6 +21,7 @@
 #include <freerdp/constants.h>
 #include <freerdp/codec/color.h>
 #include <freerdp/codec/rfx.h>
+#include <freerdp/codec/nsc.h>
 #include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
 #include <freerdp/channels/audin.h>
@@ -68,6 +69,9 @@ struct wr_server {
     uint32_t mirror_width, mirror_height;
 
     RFX_CONTEXT *rfx;
+    NSC_CONTEXT *nsc;
+    // Codec negotiated with client: 0 unset, 1 RemoteFX, 2 NSCodec, 3 raw pixels.
+    int codec;
     wStream *stream;
 };
 
@@ -317,18 +321,126 @@ static bool ensure_mirror_size(struct wr_server *s, const struct wr_frame *f) {
     return true;
 }
 
+// Raw pixels through Surface Bits with codec id 0. No decoder is involved and
+// every client reads it, four bytes per pixel.
+static bool send_raw_surface(struct wr_server *s, const struct wr_frame *f,
+                             int32_t x, int32_t y, int32_t w, int32_t h) {
+    const UINT32 stride = (UINT32)w * 4;
+    const int bpp = f->bytes_per_pixel;
+    const bool mem_bgr = wr_format_is_bgr(f->format);
+    const UINT32 band = 3;    // three rows, 15 KB, under the fastpath limit
+
+    BYTE *buf = malloc((size_t)stride * band);
+    if (!buf) return false;
+
+    for (int32_t row0 = 0; row0 < h; row0 += (int32_t)band) {
+        const int32_t rows = (h - row0 < (int32_t)band) ? h - row0 : (int32_t)band;
+        // Surface bits carry uncompressed rows bottom-up.
+        for (int32_t r = 0; r < rows; r++) {
+            const uint8_t *src = f->pixels + (size_t)(y + row0 + (rows - 1 - r)) * f->stride
+                               + (size_t)x * (size_t)bpp;
+            BYTE *dst = buf + (size_t)r * stride;
+            for (int32_t col = 0; col < w; col++) {
+                uint32_t px = 0;
+                if (bpp == 4) {
+                    memcpy(&px, src, 4);
+                    if (!mem_bgr)
+                        px = (px & 0xFF00FF00u) | ((px & 0x000000FFu) << 16)
+                           | ((px & 0x00FF0000u) >> 16);
+                } else {
+                    dst[col * 4 + 0] = src[2];
+                    dst[col * 4 + 1] = src[1];
+                    dst[col * 4 + 2] = src[0];
+                }
+                dst[col * 4 + 3] = 0xFF;
+                if (bpp == 4) memcpy(dst + col * 4, &px, 4);
+                src += bpp;
+            }
+        }
+
+        SURFACE_BITS_COMMAND cmd = { 0 };
+        cmd.cmdType = CMDTYPE_SET_SURFACE_BITS;
+        cmd.skipCompression = TRUE;
+        cmd.destLeft = (UINT16)x;
+        cmd.destTop = (UINT16)(y + row0);
+        cmd.destRight = (UINT16)(x + w);
+        cmd.destBottom = (UINT16)(y + row0 + rows);
+        cmd.bmp.bpp = 32;
+        cmd.bmp.codecID = 0;                 // raw pixels, no decoder
+        cmd.bmp.width = (UINT16)w;
+        cmd.bmp.height = (UINT16)rows;
+        cmd.bmp.bitmapDataLength = stride * (UINT32)rows;
+        cmd.bmp.bitmapData = buf;
+
+        rdpUpdate *update = s->peer->context->update;
+        if (!update->BeginPaint(s->peer->context) ||
+            !update->SurfaceBits(s->peer->context, &cmd) ||
+            !update->EndPaint(s->peer->context)) {
+            free(buf);
+            return false;
+        }
+    }
+    free(buf);
+    return true;
+}
+
+// NSCodec, which mstsc decodes and which compresses harder than RemoteFX.
+static bool send_nsc_frame(struct wr_server *s, const struct wr_frame *f,
+                           int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (!s->nsc) return true;
+
+    mirror_rect(s, f, x, y, w, h);
+
+    const size_t dst_stride = (size_t)f->width * 4;
+    const BYTE *src = s->mirror + (size_t)y * dst_stride + (size_t)x * 4;
+
+    Stream_SetPosition(s->stream, 0);
+    if (!nsc_compose_message(s->nsc, s->stream, src, (UINT32)w, (UINT32)h, (UINT32)dst_stride))
+        return false;
+
+    SURFACE_BITS_COMMAND cmd = { 0 };
+    cmd.cmdType = CMDTYPE_SET_SURFACE_BITS;
+    cmd.skipCompression = TRUE;
+    cmd.destLeft = (UINT16)x;
+    cmd.destTop = (UINT16)y;
+    cmd.destRight = (UINT16)(x + w);
+    cmd.destBottom = (UINT16)(y + h);
+    cmd.bmp.bpp = 32;
+    cmd.bmp.codecID = (UINT16)freerdp_settings_get_uint32(
+        s->peer->context->settings, FreeRDP_NSCodecId);
+    cmd.bmp.width = (UINT16)w;
+    cmd.bmp.height = (UINT16)h;
+    cmd.bmp.bitmapDataLength = (UINT32)Stream_GetPosition(s->stream);
+    cmd.bmp.bitmapData = Stream_Buffer(s->stream);
+
+    rdpUpdate *update = s->peer->context->update;
+    return update->BeginPaint(s->peer->context) &&
+           update->SurfaceBits(s->peer->context, &cmd) &&
+           update->EndPaint(s->peer->context);
+}
+
 // Surface bits carrying a RemoteFX message.
 //
 // Raw pixels in a surface command (codec NONE) are legal on paper and refused
 // in practice: the first attempt sent them, the send failed, and the client
 // crashed. Clients negotiate a codec and RemoteFX is the one they all have.
 static bool send_frame(struct wr_server *s, const struct wr_frame *f, bool full) {
-    if (!s->peer || !s->peer_activated || !s->rfx) return true;
+    if (!s->peer || !s->peer_activated) return true;
 
     const bool resized = s->mirror_size != (size_t)f->width * f->height * 4;
     if (!ensure_mirror_size(s, f)) return false;
+    if (resized) full = true;    // a resized mirror holds nothing the client has seen
+
+    if (!full && !f->damage_overflowed && f->damage_count == 0)
+        return true;    // the frame carries no damage: nothing changed
+
+    if (s->codec == 2)
+        return send_nsc_frame(s, f, 0, 0, (int32_t)f->width, (int32_t)f->height);
+    if (s->codec == 3)
+        return send_raw_surface(s, f, 0, 0, (int32_t)f->width, (int32_t)f->height);
+    if (!s->rfx) return true;
+
     if (resized) {
-        full = true;    // a resized mirror holds nothing the client has seen
         // The encoder is sized to the same resolution: a changed output needs a
         // fresh context or rfx_compose_message refuses the frame.
         if (!rfx_context_reset(s->rfx, f->width, f->height)) return false;
@@ -337,8 +449,6 @@ static bool send_frame(struct wr_server *s, const struct wr_frame *f, bool full)
     RFX_RECT rects[WR_MAX_DAMAGE];
     size_t count = 0;
 
-    if (!full && !f->damage_overflowed && f->damage_count == 0)
-        return true;    // the frame carries no damage: nothing changed
     if (full || f->damage_overflowed) {
         mirror_rect(s, f, 0, 0, (int32_t)f->width, (int32_t)f->height);
         rects[count++] = (RFX_RECT){ 0, 0, (UINT16)f->width, (UINT16)f->height };
@@ -774,6 +884,32 @@ static BOOL peer_activate(freerdp_peer *peer) {
         rfx_context_set_pixel_format(s->rfx, PIXEL_FORMAT_BGRX32);
     }
 
+    // The client decides the encoder: first RemoteFX,
+    // second NSCodec (for mstsc), raw pixels otherwise.
+    const rdpSettings *st = peer->context->settings;
+    const UINT32 rfxid = freerdp_settings_get_uint32(st, FreeRDP_RemoteFxCodecId);
+    const UINT32 nscid = freerdp_settings_get_uint32(st, FreeRDP_NSCodecId);
+    if (rfxid != 0 && freerdp_settings_get_bool(st, FreeRDP_RemoteFxCodec))
+        s->codec = 1;
+    else if (nscid != 0 && freerdp_settings_get_bool(st, FreeRDP_NSCodec))
+        s->codec = 2;
+    else
+        s->codec = 3;
+
+    if (s->codec == 2 && !s->nsc) {
+        s->nsc = nsc_context_new();
+        if (!s->nsc) {
+            fprintf(stderr, "wayrdp: could not create the NSCodec encoder\n");
+            return FALSE;
+        }
+        nsc_context_set_parameters(s->nsc, NSC_COLOR_FORMAT, PIXEL_FORMAT_BGRA32);
+        // The defaults spend too many bytes, and a link that cannot keep up
+        // queues frames and then delivers them in a burst. Colour loss 3 plus
+        // subsampling cuts that to roughly a third without visible damage.
+        nsc_context_set_parameters(s->nsc, NSC_COLOR_LOSS_LEVEL, 3);
+        nsc_context_set_parameters(s->nsc, NSC_ALLOW_SUBSAMPLING, TRUE);
+    }
+
     const UINT32 rlgr = freerdp_settings_get_uint32(peer->context->settings,
                                                     FreeRDP_RemoteFxRlgrMode);
     if (rlgr != RLGR1 && rlgr != RLGR3)
@@ -864,6 +1000,8 @@ static BOOL peer_accepted(freerdp_listener *listener, freerdp_peer *peer) {
         !freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32) ||
         !freerdp_settings_set_bool(settings, FreeRDP_SurfaceCommandsEnabled, TRUE) ||
         !freerdp_settings_set_bool(settings, FreeRDP_RemoteFxCodec, TRUE) ||
+        // mstsc negotiates no RemoteFX codec id, and can only decode NSCodec
+        !freerdp_settings_set_bool(settings, FreeRDP_NSCodec, TRUE) ||
         !freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, TRUE) ||
         // The microphone is a dynamic channel, and a server that does not
         // announce drdynvc never gets offered one.
@@ -1027,6 +1165,7 @@ void wr_server_free(struct wr_server *s) {
     }
     if (s->stream) Stream_Free(s->stream, TRUE);
     if (s->rfx) rfx_context_free(s->rfx);
+    if (s->nsc) nsc_context_free(s->nsc);
     free(s->mirror);
     free(s);
 }
