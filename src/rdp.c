@@ -773,6 +773,14 @@ static BOOL peer_activate(freerdp_peer *peer) {
         }
         rfx_context_set_pixel_format(s->rfx, PIXEL_FORMAT_BGRX32);
     }
+
+    const UINT32 rlgr = freerdp_settings_get_uint32(peer->context->settings,
+                                                    FreeRDP_RemoteFxRlgrMode);
+    if (rlgr != RLGR1 && rlgr != RLGR3)
+        fprintf(stderr, "wayrdp: unexpected RLGR mode %u, keeping RLGR1\n", rlgr);
+    else if (!rfx_context_set_mode(s->rfx, (RLGR_MODE)rlgr))
+        return FALSE;
+
     if (!rfx_context_reset(s->rfx, width, height)) return FALSE;
 
     s->peer_activated = true;
