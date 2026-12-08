@@ -302,6 +302,21 @@ static bool clamp_rect(const struct wr_frame *f, int32_t *x, int32_t *y,
     return *width > 0 && *height > 0;
 }
 
+// The BGRX32 surface the encoder reads from. Every codec path grows it, so it
+// lives in one place: a path that forgot to would write through a NULL pointer.
+static bool ensure_mirror_size(struct wr_server *s, const struct wr_frame *f) {
+    size_t needed = (size_t)f->width * f->height * 4;
+    if (needed == s->mirror_size) return true;
+
+    uint8_t *grown = realloc(s->mirror, needed);
+    if (!grown) return false;
+    s->mirror = grown;
+    s->mirror_size = needed;
+    s->mirror_width = f->width;
+    s->mirror_height = f->height;
+    return true;
+}
+
 // Surface bits carrying a RemoteFX message.
 //
 // Raw pixels in a surface command (codec NONE) are legal on paper and refused
@@ -310,14 +325,9 @@ static bool clamp_rect(const struct wr_frame *f, int32_t *x, int32_t *y,
 static bool send_frame(struct wr_server *s, const struct wr_frame *f, bool full) {
     if (!s->peer || !s->peer_activated || !s->rfx) return true;
 
-    size_t needed = (size_t)f->width * f->height * 4;
-    if (needed != s->mirror_size) {
-        uint8_t *grown = realloc(s->mirror, needed);
-        if (!grown) return false;
-        s->mirror = grown;
-        s->mirror_size = needed;
-        s->mirror_width = f->width;
-        s->mirror_height = f->height;
+    const bool resized = s->mirror_size != (size_t)f->width * f->height * 4;
+    if (!ensure_mirror_size(s, f)) return false;
+    if (resized) {
         full = true;    // a resized mirror holds nothing the client has seen
         // The encoder is sized to the same resolution: a changed output needs a
         // fresh context or rfx_compose_message refuses the frame.
