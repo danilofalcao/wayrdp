@@ -49,6 +49,11 @@ struct wr_wayland {
     int bpp;
     bool have_size, have_format, session_done, session_stopped;
 
+    // The frame that has been asked for but not answered yet. One at a time:
+    // the compositor replies on its own next repaint, and waiting for it here
+    // would hold up the input path as well.
+    struct ext_image_copy_capture_frame_v1 *pending_frame;
+
     // Earliest monotonic time a failed capture rebuild may be attempted again.
     // Without it the frame loop retries every call, which is a busy loop when
     // the compositor has gone away rather than merely stopped the session.
@@ -407,6 +412,11 @@ uint32_t wr_height(const struct wr_wayland *w) { return w->height; }
 // Release everything a capture owns. Safe to call when nothing was opened, and
 // used both on a normal close and when the compositor drops the output.
 static void capture_teardown(struct wr_wayland *w) {
+    // The pending frame points at the session and the buffer, so destroy it first.
+    if (w->pending_frame) {
+        ext_image_copy_capture_frame_v1_destroy(w->pending_frame);
+        w->pending_frame = NULL;
+    }
     if (w->pixels) { munmap(w->pixels, w->size); w->pixels = NULL; }
     if (w->buffer) { wl_buffer_destroy(w->buffer); w->buffer = NULL; }
     if (w->session) {
@@ -505,27 +515,40 @@ const struct wr_frame *wr_capture_frame(struct wr_wayland *w, int timeout_ms) {
     // it here instead of polling a session that will never answer again. A failed
     // rebuild sets a short cooldown so the next frame call cannot hot-loop.
     if (!w->session || w->session_stopped) {
+        if (w->pending_frame) {
+            ext_image_copy_capture_frame_v1_destroy(w->pending_frame);
+            w->pending_frame = NULL;
+        }
         if (now_ms() < w->reopen_retry_at_ms) return NULL;
         if (!capture_reopen(w)) return NULL;
     }
 
-    w->frame_ready = w->frame_failed = false;
-    w->frame.damage_count = 0;
-    w->frame.damage_overflowed = false;
-
     // One frame object per capture: that is the protocol's shape, not a
     // limitation, and it is what lets the compositor answer only when the
-    // screen has actually changed.
-    struct ext_image_copy_capture_frame_v1 *frame =
-        ext_image_copy_capture_session_v1_create_frame(w->session);
-    ext_image_copy_capture_frame_v1_add_listener(frame, &frame_listener, w);
-    ext_image_copy_capture_frame_v1_attach_buffer(frame, w->buffer);
-    ext_image_copy_capture_frame_v1_damage_buffer(frame, 0, 0,
-        (int32_t)w->width, (int32_t)w->height);
-    ext_image_copy_capture_frame_v1_capture(frame);
+    // screen has actually changed. Ask for it and return; the answer comes
+    // on a later call, because the compositor waits for its next repaint.
+    if (!w->pending_frame) {
+        w->frame_ready = w->frame_failed = false;
+        w->frame.damage_count = 0;
+        w->frame.damage_overflowed = false;
+
+        struct ext_image_copy_capture_frame_v1 *frame =
+            ext_image_copy_capture_session_v1_create_frame(w->session);
+        ext_image_copy_capture_frame_v1_add_listener(frame, &frame_listener, w);
+        ext_image_copy_capture_frame_v1_attach_buffer(frame, w->buffer);
+        ext_image_copy_capture_frame_v1_damage_buffer(frame, 0, 0,
+            (int32_t)w->width, (int32_t)w->height);
+        ext_image_copy_capture_frame_v1_capture(frame);
+        w->pending_frame = frame;
+        wl_display_flush(w->display);
+        return NULL;
+    }
 
     bool got = pump(w, &w->frame_ready, &w->frame_failed, timeout_ms);
-    ext_image_copy_capture_frame_v1_destroy(frame);
+    if (!got && !w->frame_failed) return NULL;    // still waiting
+
+    ext_image_copy_capture_frame_v1_destroy(w->pending_frame);
+    w->pending_frame = NULL;
 
     if (!got || w->frame_failed) return NULL;
     return &w->frame;
